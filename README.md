@@ -14,7 +14,7 @@ I use both D1 and Durable Objects, and didn't want to maintain two nearly identi
 pnpm add kysely kysely-cloudflare
 ```
 
-Requires Kysely `^0.29.0` and Node 22.12 or newer.
+Requires Kysely `^0.29.0` (and Node 22.12 or newer if you're running in Node).
 
 ## D1
 
@@ -37,7 +37,7 @@ const cat = await db
   .executeTakeFirstOrThrow();
 ```
 
-You can also pass a D1 session, such as `env.DB.withSession('first-primary')`, though the dialect won't track session bookmarks for you.
+You can also pass a D1 session, such as `env.DB.withSession('first-primary')`, though the dialect won't track session bookmarks for you. Queries on D1 run concurrently on a single `Kysely` instance, so `Promise.all()` runs them in parallel.
 
 ## Durable Objects
 
@@ -104,9 +104,9 @@ await db.transaction().execute(async (trx) => {
 });
 ```
 
-Create one Kysely instance per Durable Object. The dialect makes its own queries wait for an open transaction to finish, but queries from another instance, or direct calls on `ctx.storage`, don't wait: they run inside the transaction.
+Create one Kysely instance per Durable Object. While a transaction is open, other queries on that instance wait for it to finish (outside a transaction, queries and `db.connection()` callbacks don't block each other). Queries from another instance, or direct calls on `ctx.storage`, don't wait: they run inside the transaction.
 
-You can leave the isolation level unset or set it to `serializable`. Other isolation levels, access modes, and savepoints aren't supported.
+You can leave the isolation level unset or set it to `serializable`. Other isolation levels, access modes, and savepoints aren't supported. Calling `db.destroy()` rolls back any open transaction.
 
 ### Atomic batches
 
@@ -150,8 +150,6 @@ const dialect = new CloudflareDialect({
 You can also pass a function as `database`; it'll run before the first query. If it or `onCreateConnection` throws, the next query tries again. Inside the hook, make sure to use `connection` for queries - querying `db` there will deadlock.
 
 PRAGMAs set in the hook apply to later queries on Durable Objects, but not on D1, where a PRAGMA only affects the transaction that sets it.
-
-If a transaction fails to start inside `db.connection()`, you can keep using that connection. `db.destroy()` rolls back any open transaction.
 
 To use the dialect in Node, get a binding from Miniflare, such as `await mf.getD1Database('DB')`.
 

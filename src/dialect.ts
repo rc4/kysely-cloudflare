@@ -137,7 +137,7 @@ export class CloudflareDialect implements Dialect {
 /**
  * {@link CloudflareDialect}, typed to accept only a D1 database or session.
  *
- * D1 has no interactive transactions; use `batch()` for atomic writes.
+ * D1 has no interactive transactions; use {@link batch} for atomic writes.
  *
  * @example
  *
@@ -156,8 +156,8 @@ export class D1Dialect extends CloudflareDialect {
  * {@link CloudflareDialect}, typed to accept only `ctx.storage` or
  * `ctx.storage.sql`.
  *
- * Pass `ctx.storage` if you need transactions or `batch()`. `ctx.storage.sql`
- * also works, just without those two.
+ * Pass `ctx.storage` if you need transactions or {@link batch}.
+ * `ctx.storage.sql` also works, just without those two.
  *
  * @example
  *

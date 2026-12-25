@@ -3,7 +3,7 @@ import { CloudflareConnection, isD1, isStorage, validateDatabase } from './conne
 import type { CloudflareDatabase, CloudflareDialectConfig } from './types';
 
 /**
- * Gates non-transactional queries and nested transactions against an active
+ * Gates non-transactional queries and concurrent transactions against an active
  * Durable Object transaction, while letting D1 queries run concurrently.
  */
 export class CloudflareDriver implements Driver {
