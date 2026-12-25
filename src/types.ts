@@ -45,6 +45,10 @@ export interface DurableObjectStorageLike {
 /** A D1 database or session, `ctx.storage`, or `ctx.storage.sql`. */
 export type CloudflareDatabase = D1DatabaseLike | DurableObjectStorageLike | SqlStorageLike;
 
+/**
+ * Options for {@link CloudflareDialect}, {@link D1Dialect}, and
+ * {@link DurableObjectDialect}.
+ */
 export interface CloudflareDialectConfig<T extends CloudflareDatabase = CloudflareDatabase> {
   /** The binding, or a function that returns it. The function runs on first use. */
   database: T | (() => T | Promise<T>);
