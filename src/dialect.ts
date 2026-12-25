@@ -38,9 +38,8 @@ class CloudflareAdapter extends SqliteAdapter {
     return database !== undefined && isStorage(database);
   }
 
-  // The driver serializes connections itself. Kysely's connection mutex is held
-  // for the whole db.connection() callback, so any nested query that needs
-  // another connection (e.g. db.transaction() inside db.connection()) deadlocks.
+  // D1 runs queries concurrently; Durable Objects only serialize against an
+  // active transaction, so Kysely's outer connection mutex isn't needed.
   override get supportsMultipleConnections(): boolean {
     return true;
   }
@@ -111,6 +110,9 @@ export class CloudflareDialect implements Dialect {
 
   constructor(config: CloudflareDialectConfig) {
     this.#config = config;
+    if (typeof config.database !== 'function' && config.database) {
+      this.#database = config.database;
+    }
   }
 
   createDriver(): Driver {
@@ -124,7 +126,6 @@ export class CloudflareDialect implements Dialect {
   }
 
   createAdapter(): DialectAdapter {
-    // Kysely reads the database after the driver initializes.
     return new CloudflareAdapter(() => this.#database);
   }
 

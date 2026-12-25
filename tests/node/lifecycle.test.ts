@@ -1,7 +1,7 @@
 import { CompiledQuery, Kysely, SqliteDialect, sql, type DatabaseConnection } from 'kysely';
 import { Migrator } from 'kysely/migration';
 import { expect, test, vi } from 'vitest';
-import { batch, CloudflareDialect, type CloudflareDatabase } from '../../src';
+import { batch, CloudflareDialect, type CloudflareDatabase, type D1DatabaseLike } from '../../src';
 import { createSchema, type TestDatabase } from '../shared/suite';
 import { SQLiteStorage } from './sqlite-storage';
 
@@ -172,6 +172,117 @@ test('unsupported parameters reject without persisting a write', async () => {
     expect((await sql`select * from parameters`.execute(db)).rows).toEqual([]);
   } finally {
     await db.destroy();
+    storage.database.close();
+  }
+});
+
+test('D1 queries execute concurrently on a single Kysely instance', async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const bothStarted = Promise.withResolvers<void>();
+  const d1: D1DatabaseLike = {
+    prepare(query) {
+      return {
+        bind() {
+          return this;
+        },
+        async all<T>() {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          if (inFlight === 2) bothStarted.resolve();
+          await bothStarted.promise;
+          inFlight -= 1;
+          return { results: [{ query } as T], meta: { changes: 0, last_row_id: 0 } };
+        },
+      };
+    },
+    async batch() {
+      return [];
+    },
+  };
+  const db = new Kysely({ dialect: new CloudflareDialect({ database: d1 }) });
+  try {
+    const [first, second] = await Promise.all([
+      sql`select 1`.execute(db),
+      sql`select 2`.execute(db),
+    ]);
+    expect(maxInFlight).toBe(2);
+    expect(first.rows).toEqual([{ query: 'select 1' }]);
+    expect(second.rows).toEqual([{ query: 'select 2' }]);
+  } finally {
+    await db.destroy();
+  }
+});
+
+test('Durable Object db.connection() allows concurrent queries and transactions on db', async () => {
+  const storage = new SQLiteStorage();
+  const db = new Kysely<TestDatabase>({ dialect: new CloudflareDialect({ database: storage }) });
+  try {
+    await createSchema(db);
+    await db.connection().execute(async (reserved) => {
+      await db.transaction().execute(async (trx) => {
+        await trx.insertInto('cats').values({ name: 'King Kibby', age: 12, active: 1 }).execute();
+      });
+      expect(await db.selectFrom('cats').select('name').execute()).toEqual([
+        { name: 'King Kibby' },
+      ]);
+      expect(await reserved.selectFrom('cats').select('name').execute()).toEqual([
+        { name: 'King Kibby' },
+      ]);
+    });
+  } finally {
+    await db.destroy();
+    storage.database.close();
+  }
+});
+
+test('concurrent Durable Object transactions run sequentially', async () => {
+  const storage = new SQLiteStorage();
+  const db = new Kysely<TestDatabase>({ dialect: new CloudflareDialect({ database: storage }) });
+  const enteredFirst = Promise.withResolvers<void>();
+  const finishFirst = Promise.withResolvers<void>();
+  try {
+    await createSchema(db);
+    const first = db.transaction().execute(async (trx) => {
+      await trx.insertInto('cats').values({ name: 'King Kibby', age: 12, active: 1 }).execute();
+      enteredFirst.resolve();
+      await finishFirst.promise;
+    });
+    await enteredFirst.promise;
+    const second = db.transaction().execute(async (trx) => {
+      const existing = await trx.selectFrom('cats').select('name').execute();
+      await trx.insertInto('cats').values({ name: 'Queen Eleanor', age: 9, active: 1 }).execute();
+      return existing;
+    });
+    finishFirst.resolve();
+    await first;
+    expect(await second).toEqual([{ name: 'King Kibby' }]);
+    expect(await db.selectFrom('cats').select('name').orderBy('id').execute()).toEqual([
+      { name: 'King Kibby' },
+      { name: 'Queen Eleanor' },
+    ]);
+  } finally {
+    finishFirst.resolve();
+    await db.destroy();
+    storage.database.close();
+  }
+});
+
+test('supportsTransactionalDdl reflects direct bindings before the first query', async () => {
+  const storage = new SQLiteStorage();
+  const directStorage = new Kysely({ dialect: new CloudflareDialect({ database: storage }) });
+  const directSql = new Kysely({ dialect: new CloudflareDialect({ database: storage.sql }) });
+  const lazyStorage = new Kysely({
+    dialect: new CloudflareDialect({ database: async () => storage }),
+  });
+  try {
+    expect(directStorage.getExecutor().adapter.supportsTransactionalDdl).toBe(true);
+    expect(directSql.getExecutor().adapter.supportsTransactionalDdl).toBe(false);
+    expect(lazyStorage.getExecutor().adapter.supportsTransactionalDdl).toBe(false);
+    await sql`select 1`.execute(lazyStorage);
+    expect(lazyStorage.getExecutor().adapter.supportsTransactionalDdl).toBe(true);
+  } finally {
+    await Promise.all([directStorage.destroy(), directSql.destroy(), lazyStorage.destroy()]);
     storage.database.close();
   }
 });

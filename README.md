@@ -116,7 +116,7 @@ import { batch } from 'kysely-cloudflare';
 const [inserted, selected] = await batch(db, [
   db.insertInto('cat').values({ name: 'Kibby' }).returning('id').compile(),
   db.selectFrom('cat').selectAll().compile(),
-] as const);
+]);
 ```
 
 Make sure you build the queries from the same `db` you pass to `batch()`, so its plugins apply. For raw SQL, use `.compile(db)`. You'll get one `QueryResult` back per query, in order.

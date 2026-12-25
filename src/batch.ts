@@ -24,13 +24,13 @@ export type BatchResults<T extends readonly CompiledQuery[]> = {
  *     .returning('id')
  *     .compile(),
  *   db.selectFrom('cat').selectAll().compile(),
- * ] as const);
+ * ]);
  * ```
  *
  * @param db - The Kysely instance that compiled the queries.
  * @param queries - Queries from `.compile()`, or `.compile(db)` for raw SQL.
  */
-export async function batch<T extends readonly CompiledQuery[]>(
+export async function batch<const T extends readonly CompiledQuery[]>(
   db: Kysely<any>,
   queries: T,
 ): Promise<BatchResults<T>> {
