@@ -1,6 +1,7 @@
 import {
   DeleteQueryNode,
   InsertQueryNode,
+  RawNode,
   UpdateQueryNode,
   type CompiledQuery,
   type DatabaseConnection,
@@ -51,8 +52,11 @@ function isMutation(query: CompiledQuery): boolean {
 }
 
 function d1Result<R>(query: CompiledQuery, result: D1ResultLike<R>): QueryResult<R> {
-  // Match the Durable Object path: reads don't report affected rows.
-  if (!isMutation(query) && result.meta.changes === 0) return { rows: result.results };
+  // Match the Durable Object path: built non-mutations and non-writing raw
+  // queries don't report affected rows.
+  if (!isMutation(query) && (!RawNode.is(query.query) || result.meta.changes === 0)) {
+    return { rows: result.results };
+  }
   return {
     rows: result.results,
     numAffectedRows: BigInt(result.meta.changes),
@@ -85,21 +89,19 @@ function normalizeParameter(value: unknown): SqlValue {
 
 export class CloudflareConnection implements DatabaseConnection {
   readonly database: CloudflareDatabase;
-  readonly #reserve?: () => Promise<void>;
+  readonly #waitForTransaction?: () => Promise<void>;
 
   /**
-   * @param reserve - Waits for exclusive use of the binding. Called before each
-   *   query because Kysely can keep using a connection after the driver
-   *   releases it (when a transaction fails to start inside
-   *   `db.connection()`).
+   * @param waitForTransaction - Waits for any other connection's active Durable
+   *   Object transaction to finish before running a query.
    */
-  constructor(database: CloudflareDatabase, reserve?: () => Promise<void>) {
+  constructor(database: CloudflareDatabase, waitForTransaction?: () => Promise<void>) {
     this.database = database;
-    this.#reserve = reserve;
+    this.#waitForTransaction = waitForTransaction;
   }
 
   async executeQuery<R>(query: CompiledQuery): Promise<QueryResult<R>> {
-    await this.#reserve?.();
+    await this.#waitForTransaction?.();
     if (isD1(this.database)) {
       if (isMutation(query)) return (await this.executeBatch([query]))[0]! as QueryResult<R>;
       return d1Result(query, await this.#prepare(this.database, query).all<R>());
@@ -109,7 +111,7 @@ export class CloudflareConnection implements DatabaseConnection {
 
   async executeBatch(queries: readonly CompiledQuery[]): Promise<QueryResult<UnknownRow>[]> {
     if (queries.length === 0) return [];
-    await this.#reserve?.();
+    await this.#waitForTransaction?.();
     const database = this.database;
     if (isD1(database)) {
       // Read changes() in the same batch so no other statement runs in between.
@@ -163,7 +165,11 @@ export class CloudflareConnection implements DatabaseConnection {
     const cursor = sql.exec(query.sql, ...query.parameters.map(normalizeParameter));
     // The cursor runs lazily; rowsWritten is final only once it's consumed.
     const rows = cursor.toArray() as R[];
-    if (!isMutation(query) && cursor.rowsWritten === 0) return { rows };
+    // Only check changes() for built DML and raw queries that wrote rows;
+    // DDL writes to sqlite_schema without resetting SQLite's changes() counter.
+    if (!isMutation(query) && (!RawNode.is(query.query) || cursor.rowsWritten === 0)) {
+      return { rows };
+    }
     const [meta] = sql.exec(CHANGES_SQL).toArray();
     const changes = BigInt(meta!.changes as number);
     return {

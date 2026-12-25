@@ -3,16 +3,20 @@ import { CloudflareConnection, isD1, isStorage, validateDatabase } from './conne
 import type { CloudflareDatabase, CloudflareDialectConfig } from './types';
 
 /**
- * Gives one connection at a time exclusive use of the binding, so queries from
- * outside a Durable Object transaction can't run inside it.
+ * Gates non-transactional queries and nested transactions against an active
+ * Durable Object transaction, while letting D1 queries run concurrently.
  */
 export class CloudflareDriver implements Driver {
   readonly #config: CloudflareDialectConfig;
   readonly #onInitialized: (database: CloudflareDatabase) => void;
   #database?: CloudflareDatabase;
-  #available: Promise<void> = Promise.resolve();
-  readonly #leases = new WeakMap<DatabaseConnection, () => void>();
-  #transaction?: { commit: PromiseWithResolvers<boolean>; done: Promise<void> };
+  #sharedConnection?: CloudflareConnection;
+  #transaction?: {
+    owner: DatabaseConnection;
+    commit: PromiseWithResolvers<boolean>;
+    done: Promise<void>;
+    released: PromiseWithResolvers<void>;
+  };
   readonly #rollback = new Error('Rolled back');
 
   constructor(
@@ -27,66 +31,72 @@ export class CloudflareDriver implements Driver {
     const { database: binding } = this.#config;
     const database = typeof binding === 'function' ? await binding() : binding;
     validateDatabase(database);
-    await this.#config.onCreateConnection?.(new CloudflareConnection(database));
+    const connection = new CloudflareConnection(database);
+    await this.#config.onCreateConnection?.(connection);
     this.#database = database;
+    if (!isStorage(database)) this.#sharedConnection = connection;
     this.#onInitialized(database);
   }
 
   async acquireConnection(): Promise<DatabaseConnection> {
-    const connection = new CloudflareConnection(this.#database!, () => this.#reserve(connection));
-    await this.#reserve(connection);
+    if (this.#sharedConnection) return this.#sharedConnection;
+    const connection = new CloudflareConnection(this.#database!, () =>
+      this.#waitForTransaction(connection),
+    );
     return connection;
   }
 
-  async #reserve(connection: DatabaseConnection): Promise<void> {
-    if (this.#leases.has(connection)) return;
-    const available = this.#available;
-    const released = Promise.withResolvers<void>();
-    this.#available = released.promise;
-    await available;
-    this.#leases.set(connection, released.resolve);
+  async #waitForTransaction(connection: DatabaseConnection): Promise<void> {
+    while (this.#transaction && this.#transaction.owner !== connection) {
+      // oxlint-disable-next-line no-await-in-loop -- re-check in case another transaction starts next
+      await this.#transaction.released.promise;
+    }
   }
 
   async beginTransaction(
     connection: DatabaseConnection,
     settings: TransactionSettings,
   ): Promise<void> {
+    const database = this.#database!;
+    if (isD1(database)) {
+      throw new Error("D1 doesn't support transactions; use batch() for atomic writes");
+    }
+    if (!isStorage(database)) {
+      throw new Error('Transactions require ctx.storage, not ctx.storage.sql');
+    }
+    if (
+      settings.accessMode
+      || (settings.isolationLevel && settings.isolationLevel !== 'serializable')
+    ) {
+      throw new Error(
+        "Durable Object transactions don't support access modes or isolation levels other than serializable",
+      );
+    }
+    while (this.#transaction) {
+      // oxlint-disable-next-line no-await-in-loop -- re-check in case another transaction starts next
+      await this.#transaction.released.promise;
+    }
+    // Hold the native transaction open until Kysely commits or rolls back.
+    const started = Promise.withResolvers<void>();
+    const commit = Promise.withResolvers<boolean>();
+    const released = Promise.withResolvers<void>();
+    const done = database
+      .transaction(async () => {
+        started.resolve();
+        if (!(await commit.promise)) throw this.#rollback;
+      })
+      .catch((error: unknown) => {
+        started.reject(error);
+        if (error !== this.#rollback) throw error;
+      });
+    // finishTransaction() surfaces this error; don't report it as unhandled first.
+    done.catch(() => {});
+    this.#transaction = { owner: connection, commit, done, released };
     try {
-      await this.#reserve(connection);
-      const database = this.#database!;
-      if (isD1(database)) {
-        throw new Error("D1 doesn't support transactions; use batch() for atomic writes");
-      }
-      if (!isStorage(database)) {
-        throw new Error('Transactions require ctx.storage, not ctx.storage.sql');
-      }
-      if (
-        settings.accessMode
-        || (settings.isolationLevel && settings.isolationLevel !== 'serializable')
-      ) {
-        throw new Error(
-          "Durable Object transactions don't support access modes or isolation levels other than serializable",
-        );
-      }
-      // Hold the native transaction open until Kysely commits or rolls back.
-      const started = Promise.withResolvers<void>();
-      const commit = Promise.withResolvers<boolean>();
-      const done = database
-        .transaction(async () => {
-          started.resolve();
-          if (!(await commit.promise)) throw this.#rollback;
-        })
-        .catch((error: unknown) => {
-          started.reject(error);
-          if (error !== this.#rollback) throw error;
-        });
-      // finishTransaction() surfaces this error; don't report it as unhandled first.
-      done.catch(() => {});
-      this.#transaction = { commit, done };
       await started.promise;
     } catch (error) {
       this.#transaction = undefined;
-      await this.releaseConnection(connection);
+      released.resolve();
       throw error;
     }
   }
@@ -107,13 +117,11 @@ export class CloudflareDriver implements Driver {
       await transaction.done;
     } finally {
       this.#transaction = undefined;
+      transaction.released.resolve();
     }
   }
 
-  async releaseConnection(connection: DatabaseConnection): Promise<void> {
-    this.#leases.get(connection)?.();
-    this.#leases.delete(connection);
-  }
+  async releaseConnection(): Promise<void> {}
 
   async destroy(): Promise<void> {
     await this.#finishTransaction(false);

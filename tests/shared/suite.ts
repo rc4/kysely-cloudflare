@@ -91,12 +91,16 @@ export function databaseSuite(
         }));
       return;
     }
-    test('reads omit affected-row counts and raw writes report them', async () =>
+    test('reads and DDL omit affected-row counts while raw writes report them', async () =>
       run(async (db) => {
         const write = await sql`insert into cats (name, active) values ('King Kibby', 1)`.execute(
           db,
         );
         expect(write.numAffectedRows).toBe(1n);
+        const ddl = await db.executeQuery(
+          db.schema.createTable('extra').addColumn('id', 'integer').compile(),
+        );
+        expect(ddl).toEqual({ rows: [] });
         const select = await db.executeQuery(db.selectFrom('cats').select('name').compile());
         expect(select).toEqual({ rows: [{ name: 'King Kibby' }] });
       }));
